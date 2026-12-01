@@ -65,7 +65,13 @@ class InterfaceLinuxTest(unittest.TestCase):
                 patch.object(interface.filedialog, "asksaveasfilename", return_value=str(destino)),
                 patch.object(interface, "mostrar_alerta_erro", side_effect=lambda _, mensagem: erros.append(AssertionError(mensagem))),
             ):
-                app.after_idle(testar_janela)
+                mainloop = app.mainloop
+
+                def iniciar_teste():
+                    app.after_idle(testar_janela)
+                    mainloop()
+
+                app.mainloop = iniciar_teste
                 interface.start_interface(app)
 
         if erros:
