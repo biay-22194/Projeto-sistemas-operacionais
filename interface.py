@@ -46,7 +46,7 @@ def mostrar_alerta_erro(parent_app, mensagem):
     btn_fechar.pack(pady=5)
 
 
-def start_interface():
+def start_interface(app=None):
     """
     Função principal que inicializa a interface gráfica, constrói os formulários,
     associa os eventos aos botões e gere o ciclo de vida do simulador.
@@ -54,7 +54,8 @@ def start_interface():
     # Configuração global do tema visual da aplicação
     ctk.set_appearance_mode("dark")
     
-    app = ctk.CTk()
+    if app is None:
+        app = ctk.CTk()
     app.title("Simulador Visual de Sistema Operacional")
     app.geometry("1100x750")
     
