@@ -1,6 +1,6 @@
 # Simulador Visual de Escalonamento de Tarefas — Projeto A
 
-Projeto acadêmico de **Sistemas Operacionais**, desenvolvido em **Python**, para simular o escalonamento de tarefas periódicas em uma ou mais CPUs. A aplicação permite acompanhar a execução por ticks, comparar os algoritmos **Rate Monotonic (RM)** e **Earliest Deadline First (EDF)** e visualizar o resultado em um **gráfico de Gantt**.
+Projeto acadêmico de **Sistemas Operacionais**, desenvolvido em **Python**, para simular tarefas periódicas, aperiódicas e esporádicas em uma ou mais CPUs. A aplicação permite acompanhar a execução por ticks, comparar **RM**, **EDF** e **FIFO** e visualizar o resultado em um **gráfico de Gantt**.
 
 ## Funcionalidades
 
@@ -9,7 +9,9 @@ Projeto acadêmico de **Sistemas Operacionais**, desenvolvido em **Python**, par
 - Escalonamento por **RM** (prioridade associada ao período) e **EDF** (prioridade associada ao prazo absoluto mais próximo).
 - Simulação por ticks, com chegada e ativação periódica de tarefas, limitada a **10 ativações por tarefa periódica**.
 - Execução em **múltiplas CPUs**, com preempção, controle de quantum e registro da ociosidade.
-- Acompanhamento dos estados das tarefas: **Nova, Pronta, Executando, Bloqueada e Concluída** (tarefas aperiódicas podem ser exibidas como ignoradas).
+- Acompanhamento dos estados das tarefas: **Nova, Pronta, Executando, Bloqueada e Concluída**.
+- Atendimento de tarefas aperiódicas e esporádicas por servidores BS, PS, DS e SS.
+- Teste de escalonabilidade ao carregar um arquivo, incluir ou editar uma tarefa, ou alterar o escalonador, quantum ou número de CPUs.
 - Identificação de eventos de **chegada, conclusão e perda de prazo**.
 - Interface gráfica para alterar parâmetros do sistema e características das tarefas, com mensagens de validação.
 - Execução passo a passo ou automática, com possibilidade de pausar e **retroceder ticks**.
@@ -62,7 +64,7 @@ O simulador lê um arquivo de texto com **campos separados por ponto e vírgula 
 algoritmo;quantum;quantidade_cpus
 ```
 
-- `algoritmo`: `rm` ou `edf`.
+- `algoritmo`: `rm`, `edf` ou `fifo`.
 - `quantum`: inteiro maior que zero.
 - `quantidade_cpus`: inteiro maior que zero.
 
@@ -76,9 +78,9 @@ id;cor;ingresso;duracao;periodo;prazo;lista_eventos
 - `cor`: nome de cor reconhecido pela interface (por exemplo, `red`, `blue`, `green`) ou código hexadecimal válido.
 - `ingresso`: tick inicial de chegada (não negativo).
 - `duracao`: quantidade de ticks de CPU exigidos por ativação (maior que zero).
-- `periodo`: intervalo entre ativações; valores positivos indicam tarefas periódicas. Na implementação atual, `0` indica tarefa aperiódica, não escalonada pelo motor periódico.
+- `periodo`: positivo para tarefas periódicas; zero para tarefas aperiódicas que chegam uma vez; negativo para tarefas esporádicas, cujo intervalo mínimo é o valor absoluto desse campo.
 - `prazo`: prazo relativo para concluir cada ativação (maior que zero).
-- `lista_eventos`: campo presente no formato de entrada; nos testes fornecidos foi utilizado `[]`.
+- `lista_eventos`: para tarefas esporádicas, contém os instantes de chegada relativos ao ingresso, separados por vírgulas. Uma tarefa com ingresso `10`, período `-5` e lista `0,5,12` chega nos ticks `10`, `15` e `22`. Para as demais tarefas, use `[]`.
 
 **Exemplo (`exemplo.txt`):**
 
@@ -90,6 +92,23 @@ C;green;0;1;8;8;[]
 ```
 
 O prazo absoluto de cada ativação é calculado a partir do instante dessa ativação mais o prazo relativo. O programa registra uma perda de prazo caso a ocorrência ainda não tenha sido concluída quando o prazo é atingido.
+
+## Servidores e teste de escalonabilidade
+
+Use um ID com prefixo e número inteiro, como `BS1`, `PS1`, `DS1` ou `SS1`. O ingresso define quando o servidor pode começar a atender, a duração define o orçamento de CPU e o período controla a reposição. Para BS, PS e DS, o prazo limita a janela de atendimento de cada período. Para SS, o prazo relativo é usado na prioridade EDF durante o atendimento.
+
+| Servidor | Política |
+|---|---|
+| BS | Usa somente CPUs que ficariam ociosas, dentro do orçamento da janela. |
+| PS | Repõe o orçamento no início de cada período e descarta a sobra assim que a fila fica vazia. |
+| DS | Repõe o orçamento no início de cada período e pode usar a sobra até o fim da janela. |
+| SS | Preserva a sobra e repõe cada tick consumido um período após o uso. A reposição por tick é a variante conservadora usada neste simulador. |
+
+Os servidores compartilham uma fila. Um servidor retira um pedido enquanto o atende. Se deixar de executar, o pedido volta a ficar disponível. O Gantt usa borda grossa para o servidor e borda tracejada para a tarefa atendida, com o mesmo número de CPU nos dois blocos.
+
+A admissão soma a utilização das tarefas periódicas e dos servidores que reservam CPU. Em seguida, simula a carga configurada até o fim e recusa a configuração se uma ocorrência perder o prazo. O teste cobre as dez ativações das tarefas periódicas, a chegada única das aperiódicas, os instantes fornecidos para as esporádicas e a política dos servidores. Para alterações durante a execução, o teste parte do tick atual.
+
+Carregue `teste_projeto_b.txt` na interface para ver um exemplo misto. No formulário, use **Adicionar Tarefa** para incluir uma tarefa ou servidor durante a execução. Para executar os testes do motor, use `python -m unittest teste_projeto_b`.
 
 ## Como utilizar
 
@@ -112,7 +131,7 @@ O prazo absoluto de cada ativação é calculado a partir do instante dessa ativ
 
 As tarefas são organizadas por identificador no eixo vertical; o eixo horizontal representa os ticks da simulação.
 
-## Testes realizados
+## Testes manuais do Projeto A
 
 Durante a revisão final, foram executados testes manuais de:
 
@@ -136,6 +155,7 @@ Projeto-sistemas-operacionais/
 ├── main.py          # Ponto de entrada
 ├── interface.py     # Interface e controles do usuário
 ├── simulator.py     # Relógio, ocorrências, CPUs, histórico e eventos
+├── servidores.py    # Orçamentos e reposições dos servidores
 ├── structs.py       # TCB e algoritmos RM/EDF
 ├── utils.py         # Leitura e validação dos arquivos .txt
 ├── gantt.py         # Desenho e exportação do gráfico
@@ -157,6 +177,5 @@ O empacotamento deve ser realizado e testado no sistema operacional de destino: 
 
 ## Observações
 
-- Tarefas com período `0` não são executadas pelo mecanismo periódico atual.
 - Os resultados podem depender das características das tarefas, dos prazos e da quantidade de CPUs.
 - O projeto foi desenvolvido para fins didáticos, como representação simplificada de conceitos de escalonamento de Sistemas Operacionais.

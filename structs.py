@@ -1,5 +1,6 @@
 from dataclasses import dataclass, field
 import random
+import re
 
 @dataclass
 class TCB:
@@ -26,6 +27,33 @@ class TCB:
     def __post_init__(self):
         """Inicializa o tempo restante de processamento com o valor total da duração inicial."""
         self.tempo_restante = int(self.duracao)
+
+    @property
+    def tipo_servidor(self):
+        servidor = re.fullmatch(r"(BS|PS|DS|SS)[0-9]+", self.id.upper())
+        return servidor.group(1) if servidor else None
+
+    def instantes_esporadicos(self):
+        """Valida os deslocamentos relativos e o intervalo mínimo entre chegadas."""
+        lista = self.lista_eventos
+        if isinstance(lista, str):
+            lista = lista.strip().removeprefix("[").removesuffix("]").split(",")
+        try:
+            instantes = [int(valor) for valor in lista]
+            if not instantes or instantes[0] < 0:
+                raise ValueError
+        except (TypeError, ValueError):
+            raise ValueError(f"Tarefa {self.id}: informe os instantes esporádicos como inteiros não negativos.") from None
+
+        if any(b - a < -self.periodo for a, b in zip(instantes, instantes[1:])):
+            raise ValueError(f"Tarefa {self.id}: os instantes devem respeitar o intervalo mínimo de {-self.periodo} ticks.")
+        return instantes
+
+    @property
+    def total_ativacoes(self):
+        if self.periodo < 0:
+            return len(self.instantes_esporadicos())
+        return 10 if self.periodo > 0 else 1
 
 
 class RateMonotonic:

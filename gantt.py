@@ -135,11 +135,16 @@ class GraficoGantt(tk.Frame):
                     cor = "#" + cor
 
             # Desenha o retângulo preenchido com a cor da tarefa
+            borda = {"outline": "white"}
+            if tarefa.tipo_servidor:
+                borda.update(outline="#f1c40f", width=3)
+            elif registro.get("servidor"):
+                borda.update(outline="#f1c40f", width=2, dash=(4, 2))
             try:
                 self.canvas.create_rectangle(
                     x1, y1, x2, y2,
                     fill=cor,
-                    outline="white"
+                    **borda
                 )
             except tk.TclError:
                 # Cor padrão em caso de erro no nome/código hexadecimal
@@ -147,7 +152,7 @@ class GraficoGantt(tk.Frame):
                 self.canvas.create_rectangle(
                     x1, y1, x2, y2,
                     fill=cor,
-                    outline="white"
+                    **borda
                 )
 
             # Rótulo indicativo do ID da CPU no centro do bloco
@@ -410,6 +415,11 @@ class GraficoGantt(tk.Frame):
             fill="#F1C40F"
         )
         self.canvas.create_text(430, y, text="Sorteio", fill="white", anchor="w")
+
+        self.canvas.create_rectangle(75, 54, 91, 66, outline="#f1c40f", width=3)
+        self.canvas.create_text(98, 60, text="Servidor", fill="white", anchor="w")
+        self.canvas.create_rectangle(190, 54, 206, 66, outline="#f1c40f", width=2, dash=(4, 2))
+        self.canvas.create_text(213, 60, text="Aperiódica / esporádica em serviço", fill="white", anchor="w")
 
         # Ajuste dinâmico do container para permitir a rolagem horizontal
         caixa = self.canvas.bbox("all")

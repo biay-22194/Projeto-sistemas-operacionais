@@ -1,7 +1,9 @@
 from dataclasses import dataclass
+from fractions import Fraction
 import copy
 from itertools import groupby
 import random
+from servidores import Servidor
 
 @dataclass
 class Ocorrencia:
@@ -36,6 +38,9 @@ class Simulador:
             raise ValueError("O quantum deve ser um número inteiro maior que zero.")
 
         self.ocorrencias = []          # Lista de todas as ocorrências de tarefas ativadas
+        self.servidores = {}
+        self.em_teste = False
+        self.semente_sorteio = random.getrandbits(64)
         self.finalizado = False        # Flag que sinaliza o encerramento da simulação
         self.historico = []            # Registo dos estados em cada tick para o Gráfico de Gantt
         self.eventos_gantt = []        # Eventos pontuais (Chegada, Conclusão, Perda de Prazo)
@@ -66,14 +71,56 @@ class Simulador:
             tarefa.tempo_espera = 0
             tarefa.tempo_restante = tarefa.duracao
 
-            if tarefa.periodo == 0:
-                tarefa.estado = "Ignorada"
-                print(f"Aviso: tarefa {tarefa.id} ignorada (aperiódica).")
-            elif tarefa.periodo < 0:
-                raise ValueError(f"Período inválido na tarefa {tarefa.id}")
+            if tarefa.tipo_servidor:
+                self.criar_servidor(tarefa)
 
         # Salva o snapshot inicial do sistema no instante 0
+        self.testar_escalonabilidade()
         self.salvar_estado()
+
+    def criar_servidor(self, tarefa):
+        ocorrencia = Ocorrencia(tarefa, 1, tarefa.ingresso, tarefa.ingresso + tarefa.prazo, 0, "Bloqueada")
+        self.servidores[tarefa.id] = Servidor(ocorrencia)
+
+    def criar_proposta(self):
+        """Copia o estado editável e reaproveita os registros antigos, que são imutáveis."""
+        return copy.deepcopy(self, {
+            id(self.snapshots): list(self.snapshots),
+            id(self._historico_completo): self._historico_completo,
+            id(self._eventos_completos): self._eventos_completos,
+            id(self.historico): list(self.historico),
+            id(self.eventos_gantt): list(self.eventos_gantt),
+        })
+
+    def testar_escalonabilidade(self):
+        """Verifica todos os prazos da carga finita com o escalonador e CPUs configurados."""
+        tem_servidor = bool(self.servidores)
+        utilizacao = Fraction(0)
+        for tarefa in self.tarefas:
+            if tarefa.tipo_servidor:
+                if not 0 < tarefa.duracao <= min(tarefa.periodo, tarefa.prazo):
+                    raise ValueError(f"Servidor {tarefa.id}: o orçamento deve caber no período e no prazo.")
+            elif tarefa.periodo <= 0:
+                if not tem_servidor:
+                    raise ValueError(f"Tarefa {tarefa.id}: configure ao menos um servidor.")
+                if tarefa.periodo < 0:
+                    tarefa.instantes_esporadicos()
+            if tarefa.duracao > tarefa.prazo:
+                raise ValueError(f"Tarefa {tarefa.id}: a duração excede o prazo.")
+            if tarefa.periodo > 0 and tarefa.tipo_servidor != "BS":
+                utilizacao += Fraction(tarefa.duracao, tarefa.periodo)
+        if utilizacao > self.qtde_cpus:
+            raise ValueError("Carga não escalonável: a utilização reservada ultrapassa a capacidade das CPUs.")
+
+        # A cópia mantém o estado das CPUs e dos servidores, mas descarta os registros.
+        listas = (self.snapshots, self.historico, self.eventos_gantt,
+                  self._historico_completo, self._eventos_completos)
+        teste = copy.deepcopy(self, {id(lista): [] for lista in listas})
+        teste.em_teste = True
+        teste.finalizado = False
+        teste.verificar_prazos()
+        while not teste.finalizado:
+            teste.avancar_tick()
 
     def ajustar_cpus(self, quantidade):
         """Mantém os processadores remanescentes e devolve tarefas das CPUs removidas à fila."""
@@ -93,16 +140,19 @@ class Simulador:
         Respeita o limite do projeto de no máximo 10 ativações por tarefa.
         """
         for tarefa in self.tarefas:
-            if tarefa.periodo <= 0:
+            if tarefa.tipo_servidor:
                 continue
 
             quantidade = self.ativacoes[tarefa.id]
-            # Limite estipulado pelas regras do projeto (máximo de 10 execuções por tarefa periódica)
-            if quantidade >= 10:
-                continue
-
-            # Cálculo do instante exato de chegada da próxima ativação
-            proxima_ativacao = tarefa.ingresso + quantidade * tarefa.periodo
+            if tarefa.periodo < 0:
+                instantes = tarefa.instantes_esporadicos()
+                if quantidade >= len(instantes):
+                    continue
+                proxima_ativacao = tarefa.ingresso + instantes[quantidade]
+            else:
+                if quantidade >= (10 if tarefa.periodo > 0 else 1):
+                    continue
+                proxima_ativacao = tarefa.ingresso + quantidade * tarefa.periodo
 
             # Se o tempo atual atingiu o momento de ingresso, gera a ocorrência
             if self.tempo_global >= proxima_ativacao:
@@ -124,23 +174,30 @@ class Simulador:
                     "tipo": "Chegada"
                 })
 
-                print(f"  Tarefa {tarefa.id}: ativação {quantidade + 1}/10")
-
     def escalonar(self):
         """
         Aplica a lógica do algoritmo de escalonamento (RM ou EDF) e distribui
         as tarefas prontas prioritárias entre as CPUs disponíveis, aplicando critérios de desempate.
         """
         # Seleciona apenas as ocorrências que estão aptas a executar
+        fila = sorted(
+            (o for o in self.ocorrencias if o.tarefa.periodo <= 0 and o.estado in ("Pronta", "Executando")),
+            key=lambda o: (o.inicio, o.prazo_absoluto, o.tarefa.id, o.numero),
+        )
         aptas = [
             o for o in self.ocorrencias
-            if o.estado in ("Pronta", "Executando")
+            if o.tarefa.periodo > 0 and o.estado in ("Pronta", "Executando")
         ]
+        for servidor in self.servidores.values():
+            servidor.preparar(self.tempo_global, bool(fila))
+            if servidor.ocorrencia.estado in ("Pronta", "Executando"):
+                aptas.append(servidor.ocorrencia)
 
         em_execucao = {id(o) for o in self.cpus if o is not None}
 
         def chave_selecao(o):
             return (
+                o.tarefa.tipo_servidor == "BS",
                 self.algoritmo.chave_prioridade(o),
                 id(o) not in em_execucao,
                 o.prazo_absoluto,
@@ -150,22 +207,36 @@ class Simulador:
 
         aptas.sort(key=chave_selecao)
         selecionadas = []
+        vagas_servidores = len(fila)
         for _, grupo in groupby(aptas, key=chave_selecao):
             vagas = self.qtde_cpus - len(selecionadas)
             if not vagas:
                 break
             empatadas = list(grupo)
-            # Só há sorteio se o empate decidir quem fica de fora.
-            if len(empatadas) > vagas:
-                empatadas = random.sample(empatadas, vagas)
-                for ocorrencia in empatadas:
+            max_servidores = min(vagas, vagas_servidores)
+            houve_sorteio = (
+                len(empatadas) > vagas
+                or sum(bool(o.tarefa.tipo_servidor) for o in empatadas) > max_servidores
+            )
+            if houve_sorteio:
+                # A previsão de prazos e a execução precisam repetir o mesmo sorteio.
+                random.Random(self.semente_sorteio + self.tempo_global).shuffle(empatadas)
+            for ocorrencia in empatadas:
+                if ocorrencia.tarefa.tipo_servidor:
+                    if not vagas_servidores:
+                        continue
+                    vagas_servidores -= 1
+                selecionadas.append(ocorrencia)
+                vagas -= 1
+                if houve_sorteio:
                     self.eventos_gantt.append({
                         "tempo": self.tempo_global,
                         "tarefa": ocorrencia.tarefa.id,
                         "ocorrencia": ocorrencia.numero,
                         "tipo": "Sorteio",
                     })
-            selecionadas.extend(empatadas)
+                if not vagas:
+                    break
 
         # Mapeamento e distribuição das tarefas selecionadas entre os núcleos de CPU
         novas_cpus = [None] * self.qtde_cpus
@@ -186,7 +257,7 @@ class Simulador:
                 novas_cpus[i] = selecionadas.pop(0)
 
         # Atualiza os estados das ocorrências
-        for ocorrencia in self.ocorrencias:
+        for ocorrencia in aptas:
             if ocorrencia.estado == "Executando":
                 ocorrencia.estado = "Pronta"
 
@@ -203,6 +274,26 @@ class Simulador:
                 self.tempo_no_quantum[i] = 0
 
         self.cpus = novas_cpus
+        return self.distribuir_pedidos(fila)
+
+    def distribuir_pedidos(self, fila):
+        """Um servidor mantém seu pedido enquanto executa e o devolve ao ser preemptado."""
+        em_execucao = {id(o) for o in self.cpus if o is not None}
+        prontos = {id(o) for o in fila}
+        atribuidos = set()
+        for servidor in self.servidores.values():
+            if id(servidor.ocorrencia) in em_execucao and id(servidor.pedido) in prontos:
+                atribuidos.add(id(servidor.pedido))
+            else:
+                servidor.pedido = None
+
+        disponiveis = (o for o in fila if id(o) not in atribuidos)
+        for ocorrencia in self.cpus:
+            if ocorrencia is not None and ocorrencia.tarefa.tipo_servidor:
+                servidor = self.servidores[ocorrencia.tarefa.id]
+                if servidor.pedido is None:
+                    servidor.pedido = next(disponiveis)
+        return disponiveis
 
     def executar(self):
         """
@@ -216,50 +307,56 @@ class Simulador:
             if ocorrencia is None:
                 self.tempo_desligado[i] += 1
                 self.tempo_no_quantum[i] = 0
-                print(f"CPU {i}: ociosa")
                 continue
 
-            # Processamento de CPU Ativa
-            print(f"CPU {i}: executando tarefa {ocorrencia.tarefa.id}")
-
-            # Registra a execução no histórico de estados do tick atual
-            self.historico.append({
-                "tempo": self.tempo_global,
-                "cpu": i,
-                "tarefa": ocorrencia.tarefa.id,
-                "ocorrencia": ocorrencia.numero,
-                "estado": "Executando"
-            })
-
-            ocorrencia.tempo_restante -= 1
-            ocorrencia.tarefa.tempo_execucao += 1
             self.tempo_no_quantum[i] += 1
+            servidor = self.servidores.get(ocorrencia.tarefa.id)
+            if servidor:
+                pedido = servidor.pedido
+                self.registrar_execucao(ocorrencia, i, servidor=ocorrencia.tarefa.id)
+                self.registrar_execucao(pedido, i, servidor=ocorrencia.tarefa.id)
+                pedido.estado = "Executando"
+                self.processar_pedido(pedido)
+                servidor.consumir(self.tempo_global)
+                if pedido.estado == "Concluída":
+                    servidor.pedido = None
+            else:
+                self.registrar_execucao(ocorrencia, i)
+                self.processar_pedido(ocorrencia)
 
-            # Tratamento de Conclusão da Ocorrência
             if ocorrencia.tempo_restante <= 0:
-                ocorrencia.estado = "Concluída"
-                self.eventos_gantt.append({
-                    "tempo": self.tempo_global + 1,
-                    "tarefa": ocorrencia.tarefa.id,
-                    "ocorrencia": ocorrencia.numero,
-                    "tipo": "Conclusão"
-                })
-
-                print(f"CPU {i}: tarefa {ocorrencia.tarefa.id} concluída")
-
                 self.cpus[i] = None
                 self.tempo_no_quantum[i] = 0
-
-            # Tratamento de Esgotamento de Quantum (Preempção por tempo)
+                if servidor:
+                    ocorrencia.estado = "Bloqueada"
             elif (
                 self.algoritmo.quantum is not None
                 and self.tempo_no_quantum[i] >= self.algoritmo.quantum
             ):
                 ocorrencia.estado = "Pronta"
-                print(f"CPU {i}: quantum esgotado para {ocorrencia.tarefa.id}")
-
                 self.cpus[i] = None
                 self.tempo_no_quantum[i] = 0
+
+    def registrar_execucao(self, ocorrencia, cpu, servidor=None):
+        ocorrencia.tarefa.tempo_execucao += 1
+        if not self.em_teste:
+            self.historico.append({
+                "tempo": self.tempo_global, "cpu": cpu, "tarefa": ocorrencia.tarefa.id,
+                "ocorrencia": ocorrencia.numero, "estado": "Executando", "servidor": servidor,
+            })
+
+    def processar_pedido(self, ocorrencia):
+        ocorrencia.tempo_restante -= 1
+        if ocorrencia.tempo_restante <= 0:
+            self.concluir_ocorrencia(ocorrencia, self.tempo_global + 1)
+
+    def concluir_ocorrencia(self, ocorrencia, tempo):
+        ocorrencia.estado = "Concluída"
+        ocorrencia.tempo_restante = 0
+        self.eventos_gantt.append({
+            "tempo": tempo, "tarefa": ocorrencia.tarefa.id,
+            "ocorrencia": ocorrencia.numero, "tipo": "Conclusão",
+        })
 
     def atualizar_estados(self):
         """
@@ -267,8 +364,10 @@ class Simulador:
         Permite que a tabela de tarefas exiba o estado macro atual (Ex: Executando, Pronta, Concluída).
         """
         for tarefa in self.tarefas:
-            if tarefa.periodo == 0:
-                tarefa.estado = "Ignorada"
+            if tarefa.tipo_servidor:
+                ocorrencia = self.servidores[tarefa.id].ocorrencia
+                tarefa.estado = ocorrencia.estado if self.tempo_global > tarefa.ingresso else "Nova"
+                tarefa.tempo_restante = ocorrencia.tempo_restante
                 continue
 
             pendentes = [
@@ -285,7 +384,7 @@ class Simulador:
                     tarefa.estado = "Pronta"
                 elif all(o.estado == "Bloqueada" for o in pendentes):
                     tarefa.estado = "Bloqueada"
-            elif self.ativacoes[tarefa.id] == 10:
+            elif self.ativacoes[tarefa.id] == tarefa.total_ativacoes:
                 tarefa.estado = "Concluída"
             else:
                 tarefa.estado = "Nova"
@@ -299,6 +398,8 @@ class Simulador:
             "tempo_global": self.tempo_global,
             "tarefas": self.tarefas,
             "ocorrencias": self.ocorrencias,
+            "servidores": self.servidores,
+            "algoritmo": self.algoritmo,
             "finalizado": self.finalizado,
             "total_historico": len(self.historico),
             "total_eventos": len(self.eventos_gantt),
@@ -324,6 +425,8 @@ class Simulador:
             self.tempo_global = estado["tempo_global"]
             self.tarefas = estado["tarefas"]
             self.ocorrencias = estado["ocorrencias"]
+            self.servidores = estado["servidores"]
+            self.algoritmo = estado["algoritmo"]
             self.finalizado = estado["finalizado"]
             self.historico = self._historico_completo[:estado["total_historico"]]
             self.eventos_gantt = self._eventos_completos[:estado["total_eventos"]]
@@ -331,7 +434,7 @@ class Simulador:
             self.tempo_desligado = estado["tempo_desligado"]
             self.tempo_no_quantum = estado["tempo_no_quantum"]
             self.ativacoes = estado["ativacoes"]
-            self.ajustar_cpus(self.qtde_cpus)
+            self.qtde_cpus = len(self.cpus)
 
     def verificar_prazos(self):
         """Verifica se alguma ocorrência em aberto ultrapassou o seu prazo limite absoluto (deadline)."""
@@ -341,6 +444,11 @@ class Simulador:
                 and not ocorrencia.perdeu_prazo
                 and self.tempo_global >= ocorrencia.prazo_absoluto
             ):
+                if self.em_teste:
+                    raise ValueError(
+                        f"Carga não escalonável: tarefa {ocorrencia.tarefa.id}, "
+                        f"ativação {ocorrencia.numero}, perderia o prazo no tick {self.tempo_global}."
+                    )
                 ocorrencia.perdeu_prazo = True
                 self.eventos_gantt.append({
                     "tempo": self.tempo_global,
@@ -353,17 +461,7 @@ class Simulador:
 
     def verificar_fim(self):
         """Avalia se todas as tarefas do sistema foram concluídas para encerrar a simulação."""
-        todas_concluidas = all(getattr(tarefa, 'estado', '') in ("Concluída", "Ignorada") for tarefa in self.tarefas)
-        
-        if todas_concluidas and self.tarefas:
-            self.finalizado = True
-            print("\nSimulação finalizada!")
-
-            for i in range(self.qtde_cpus):
-                print(
-                    f"CPU {i}: "
-                    f"{self.tempo_desligado[i]} ticks ociosos"
-                )
+        self.finalizado = all(tarefa.tipo_servidor or tarefa.estado == "Concluída" for tarefa in self.tarefas)
 
     def avancar_tick(self):
         """
@@ -376,17 +474,22 @@ class Simulador:
         6. Gravação do snapshot para o histórico de navegação temporal.
         """
         if self.finalizado:
-            print("A simulação já terminou.")
             return
 
-        print(f"\n--- Tick {self.tempo_global} ---")
-
         self.ativar_tarefas()
-        self.escalonar()
+        for ocorrencia in self.ocorrencias:
+            if ocorrencia.tarefa.periodo <= 0 and ocorrencia.estado == "Executando":
+                ocorrencia.estado = "Pronta"
+        fila = self.escalonar()
 
         # Guarda o registro das tarefas que permaneceram em espera/bloqueio neste tick
-        for ocorrencia in self.ocorrencias:
-            if ocorrencia.estado in ("Pronta", "Bloqueada"):
+        if not self.em_teste:
+            for ocorrencia in self.ocorrencias:
+                if not (
+                    ocorrencia.estado == "Bloqueada"
+                    or (ocorrencia.tarefa.periodo > 0 and ocorrencia.estado == "Pronta")
+                ):
+                    continue
                 self.historico.append({
                     "tempo": self.tempo_global,
                     "cpu": None,
@@ -396,9 +499,21 @@ class Simulador:
                 })
 
         self.executar()
+        if not self.em_teste:
+            for ocorrencia in fila:
+                self.historico.append({
+                    "tempo": self.tempo_global, "cpu": None, "tarefa": ocorrencia.tarefa.id,
+                    "ocorrencia": ocorrencia.numero, "estado": "Pronta",
+                })
+        if not any(o.tarefa.periodo <= 0 and o.estado in ("Pronta", "Executando") for o in self.ocorrencias):
+            for servidor in self.servidores.values():
+                if servidor.ocorrencia.tarefa.tipo_servidor == "PS":
+                    servidor.saldo = servidor.ocorrencia.tempo_restante = 0
+                    servidor.ocorrencia.estado = "Bloqueada"
         self.tempo_global += 1
 
         self.verificar_prazos()
         self.atualizar_estados()
         self.verificar_fim()
-        self.salvar_estado() # Grava o estado atualizado no histórico de snapshots
+        if not self.em_teste:
+            self.salvar_estado()

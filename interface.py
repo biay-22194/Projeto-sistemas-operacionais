@@ -2,15 +2,15 @@ import customtkinter as ctk
 from gantt import GraficoGantt
 from CTkTable import CTkTable
 from tkinter import TclError, filedialog
+from copy import deepcopy
 from pathlib import Path
-from dataclasses import dataclass, field
 from structs import ESCALONADORES, TCB
 from time import perf_counter
 from utils import validar_configuracao
 from simulator import Simulador
 
 # Lista de estados válidos permitidos para as tarefas do sistema
-ESTADOS_VALIDOS = ["Nova", "Pronta", "Executando", "Bloqueada", "Concluída"]
+ESTADOS_VALIDOS = ["Pronta", "Bloqueada", "Concluída"]
 
 # ----------------------------------------------------------------------------------------------------------------------------------------------
 # INTERFACE GRÁFICA E POP-UPS
@@ -141,7 +141,7 @@ def start_interface():
 
     def carregar_simulador_inicial():
         """Instancia o objeto Simulador com as configurações atuais e as tarefas ativas."""
-        nonlocal simulador
+        nonlocal simulador, tcbs_do_sistema
         if not tcbs_do_sistema:
             simulador = None
             return
@@ -154,288 +154,175 @@ def start_interface():
 
         # Inicialização do motor de simulação
         simulador = Simulador(
-            tarefas=tcbs_do_sistema,
+            tarefas=deepcopy(tcbs_do_sistema),
             algoritmo=escalonador,
             qtde_cpus=cpus_val
         )
+        tcbs_do_sistema = simulador.tarefas
         label_tick.configure(text="Tick atual: 0")
 
     # -------------------------------------------------------------------------
     # MODIFICAÇÕES ANTES E DURANTE A EXECUÇÃO COM VALIDAÇÃO SEMÂNTICA 
     # -------------------------------------------------------------------------
+    def aceitar_proposta(proposta):
+        """Adota a mudança somente depois de verificar a carga restante."""
+        nonlocal simulador, tcbs_do_sistema
+        proposta.atualizar_estados()
+        proposta.testar_escalonabilidade()
+        proposta.verificar_fim()
+        proposta.salvar_estado()
+        parar_execucao_automatica()
+        simulador = proposta
+        tcbs_do_sistema = simulador.tarefas
+        atualizar_graficos_e_tabelas()
+
+    def sincronizar_configuracao():
+        config_so.update(
+            algoritmo=next(nome for nome, classe in ESCALONADORES.items()
+                           if isinstance(simulador.algoritmo, classe)),
+            quantum=simulador.algoritmo.quantum,
+            cpus=simulador.qtde_cpus,
+        )
+        combo_algoritmo.set(config_so["algoritmo"])
+        for campo, chave in ((entry_so_quantum, "quantum"), (entry_so_cpus, "cpus")):
+            campo.delete(0, "end")
+            campo.insert(0, str(config_so[chave]))
+        atualizar_tabela_so()
+
     def aplicar_config_so():
-        """Aplica alterações de configuração do SO (Algoritmo, Quantum, CPUs) em tempo de execução."""
+        """Verifica alterações no algoritmo, quantum e número de CPUs."""
         try:
-            novo_alg = combo_algoritmo.get().strip().upper()
-            txt_quantum = entry_so_quantum.get().strip()
-            txt_cpus = entry_so_cpus.get().strip()
+            nome = combo_algoritmo.get().strip().upper()
+            quantum = int(entry_so_quantum.get() or config_so["quantum"])
+            cpus = int(entry_so_cpus.get() or config_so["cpus"])
+            if quantum < 1 or cpus < 1:
+                raise ValueError("Quantum e quantidade de CPUs devem ser maiores que zero.")
+            proposta = simulador.criar_proposta()
+            proposta.ajustar_cpus(cpus)
+            proposta.algoritmo = ESCALONADORES[nome](quantum=quantum)
+            proposta.algoritmo.preparar_tarefas(proposta.tarefas)
+            aceitar_proposta(proposta)
+            sincronizar_configuracao()
+            label_status.configure(text="Configurações do SO atualizadas.", text_color="#55FF55")
+        except ValueError as erro:
+            mostrar_alerta_erro(app, str(erro))
 
-            q_val = int(txt_quantum) if txt_quantum else config_so["quantum"]
-            c_val = int(txt_cpus) if txt_cpus else config_so["cpus"]
-
-            # Validações dos limites numéricos
-            if q_val <= 0:
-                mostrar_alerta_erro(app, "Modificação Recusada:\nO Quantum precisa ser um número maior que zero (>= 1).")
-                return
-
-            if c_val <= 0:
-                mostrar_alerta_erro(app, "Modificação Recusada:\nO sistema necessita de pelo menos 1 CPU ativa para funcionar.")
-                return
-
-            config_so["algoritmo"] = novo_alg
-            config_so["quantum"] = q_val
-            config_so["cpus"] = c_val
-
-            # Aplicação dinâmica no simulador ativo sem necessidade de reiniciar
-            if simulador:
-                simulador.ajustar_cpus(c_val)
-                simulador.algoritmo = ESCALONADORES[novo_alg](quantum=q_val)
-
-                simulador.algoritmo.preparar_tarefas(simulador.tarefas)
-
-            atualizar_tabela_so()
-            label_status.configure(text="Configurações do SO atualizadas com sucesso!", text_color="#55FF55")
-
-        except ValueError:
-            mostrar_alerta_erro(app, "Modificação Recusada:\nQuantum e número de CPUs devem ser valores inteiros válidos.")
-
-    def editar_tarefa_existente():
-        """Permite editar os atributos de uma tarefa específica garantindo a coerência semântica."""
-        v_id = entry_id.get().strip()
-
-        if not v_id:
-            mostrar_alerta_erro(app, "Operação Recusada:\nInforme o ID da tarefa que deseja alterar.")
-            return
-
-        # Procura a tarefa pelo ID informado
-        tarefa = next((t for t in tcbs_do_sistema if str(t.id).lower() == v_id.lower()), None)
-
-        if not tarefa:
-            mostrar_alerta_erro(app, f"Operação Recusada:\nNenhuma tarefa com o ID '{v_id}' foi encontrada no sistema.")
-            return
-
-        v_cor = entry_cor.get().strip()
-        v_ingresso = entry_ingresso.get().strip()
-        v_duracao = entry_duracao.get().strip()
-        v_periodo = entry_periodo.get().strip()
-        v_prazo = entry_prazo.get().strip()
-        v_novo_estado = entry_estado.get().strip().capitalize()
+    def salvar_tarefa(criar=False):
+        """Cria ou edita uma tarefa sem alterar a simulação em caso de recusa."""
+        identificador = entry_id.get().strip()
+        campos = (entry_cor, entry_ingresso, entry_duracao, entry_periodo, entry_prazo, entry_eventos)
+        cor, ingresso, duracao, periodo, prazo, eventos = (campo.get().strip() for campo in campos)
+        estado = entry_estado.get().strip().capitalize()
 
         try:
-            # --- VALIDAÇÕES SEMÂNTICAS DURANTE A EXECUÇÃO ---
-            
-            # 1. Validação do Estado da Tarefa
-            if v_novo_estado:
-                if v_novo_estado not in ESTADOS_VALIDOS:
-                    mostrar_alerta_erro(
-                        app, 
-                        f"Modificação Semântica Inválida:\nO estado '{v_novo_estado}' não é reconhecido.\n"
-                        f"Opções permitidas: {', '.join(ESTADOS_VALIDOS)}"
-                    )
-                    return
+            if not identificador:
+                raise ValueError("Informe o ID da tarefa.")
+            proposta = simulador.criar_proposta()
+            tarefa = next((t for t in proposta.tarefas if t.id.lower() == identificador.lower()), None)
+            if criar:
+                if tarefa is not None:
+                    raise ValueError(f"Já existe uma tarefa com o ID {identificador}.")
+                tarefa = TCB(identificador, "red", proposta.tempo_global, 1, 1, 1, [])
+            elif tarefa is None:
+                raise ValueError(f"Tarefa {identificador} não encontrada.")
 
-                if simulador and simulador.tempo_global > 0:
-                    ocorrencias_tarefa = [o for o in simulador.ocorrencias if o.tarefa is tarefa]
+            if cor:
+                try:
+                    app.winfo_rgb(cor)
+                except TclError:
+                    cor = "#" + cor
+                    app.winfo_rgb(cor)
 
-                    # Impede forçar execução de tarefa que ainda não ingressou no tempo global atual
-                    if v_novo_estado == "Executando" and not ocorrencias_tarefa:
-                        mostrar_alerta_erro(
-                            app, 
-                            f"Modificação Recusada:\nA tarefa '{v_id}' ainda não chegou ao seu tempo de ingresso ({tarefa.ingresso}). "
-                            "Não é possível forçar o estado 'Executando' sem uma instância ativa."
-                        )
-                        return
+            inicio = int(ingresso) if ingresso else tarefa.ingresso
+            custo = int(duracao) if duracao else tarefa.duracao
+            intervalo = int(periodo) if periodo else tarefa.periodo
+            limite = int(prazo) if prazo else (abs(intervalo) or custo if criar else tarefa.prazo)
+            if inicio < 0 or custo <= 0 or limite <= 0:
+                raise ValueError("Ingresso deve ser não negativo, e duração e prazo devem ser positivos.")
 
-                    # Atualiza o estado das ocorrências ativas
-                    if v_novo_estado == "Concluída":
-                        for o in ocorrencias_tarefa:
-                            o.estado = "Concluída"
-                            o.tempo_restante = 0
+            ativada = proposta.ativacoes.get(tarefa.id, 0) > 0
+            servidor_ativo = tarefa.tipo_servidor and proposta.tempo_global > tarefa.ingresso
+            if (ativada or servidor_ativo) and (inicio != tarefa.ingresso or intervalo != tarefa.periodo or eventos):
+                raise ValueError("Ingresso, período e eventos só podem mudar antes da primeira ativação.")
+            if not (ativada or servidor_ativo) and inicio < proposta.tempo_global:
+                raise ValueError("O ingresso de uma tarefa nova ou ainda não ativada não pode ficar no passado.")
+            if servidor_ativo and (custo != tarefa.duracao or limite != tarefa.prazo):
+                raise ValueError("Orçamento e prazo do servidor só podem mudar antes da primeira ativação.")
+            if estado and (criar or tarefa.tipo_servidor or estado not in ESTADOS_VALIDOS):
+                raise ValueError("Para uma tarefa comum já ativa, use Pronta, Bloqueada ou Concluída.")
 
-                    elif v_novo_estado in ["Pronta", "Bloqueada"]:
-                        for o in ocorrencias_tarefa:
-                            if o.estado != "Concluída":
-                                o.estado = v_novo_estado
+            ativas = [o for o in proposta.ocorrencias if o.tarefa is tarefa and o.estado != "Concluída"]
+            if estado and not ativas:
+                raise ValueError("A tarefa precisa ter uma ocorrência ativa para mudar de estado.")
+            for ocorrencia in ativas:
+                restante = ocorrencia.tempo_restante + custo - tarefa.duracao
+                if restante <= 0 and estado != "Concluída":
+                    raise ValueError("A nova duração deve superar o tempo que a ocorrência já executou.")
+                ocorrencia.tempo_restante = restante
+                ocorrencia.prazo_absoluto = ocorrencia.inicio + limite
+                if estado == "Concluída":
+                    proposta.concluir_ocorrencia(ocorrencia, proposta.tempo_global)
+                elif estado:
+                    ocorrencia.estado = estado
 
-                tarefa.estado = v_novo_estado
+            tarefa.cor = cor or tarefa.cor
+            tarefa.ingresso = inicio
+            tarefa.duracao = custo
+            tarefa.periodo = intervalo
+            tarefa.prazo = limite
+            tarefa.lista_eventos = eventos or tarefa.lista_eventos
+            if intervalo < 0:
+                tarefa.lista_eventos = tarefa.instantes_esporadicos()
+            if criar:
+                proposta.tarefas.append(tarefa)
+                proposta.ativacoes[tarefa.id] = 0
+            if tarefa.tipo_servidor and not servidor_ativo:
+                proposta.criar_servidor(tarefa)
 
-            # 2. Validação da Duração da Tarefa
-            if v_duracao:
-                dur = int(v_duracao)
-                if dur <= 0:
-                    mostrar_alerta_erro(app, "Modificação Recusada:\nA duração da tarefa deve ser obrigatoriamente maior que zero.")
-                    return
-                
-                # Impede reduzir a duração para um valor menor do que o tempo que a tarefa já executou
-                tempo_ja_executado = getattr(tarefa, 'tempo_execucao', 0)
-                if simulador and dur < tempo_ja_executado:
-                    mostrar_alerta_erro(
-                        app, 
-                        f"Modificação Semântica Inválida:\nA tarefa '{v_id}' já executou por {tempo_ja_executado} ticks.\n"
-                        f"A nova duração ({dur}) não pode ser menor do que o tempo já processado."
-                    )
-                    return
-                 # Calcula a diferença entre a duração antiga e a nova
-                duracao_antiga = tarefa.duracao
-                diferenca = dur - duracao_antiga
-
-                # Verifica as ocorrências ainda não concluídas
-                if simulador:
-                    ocorrencias_ativas = [
-                        o for o in simulador.ocorrencias
-                        if o.tarefa is tarefa
-                        and o.estado != "Concluída"
-                    ]
-
-                    # Não permite reduzir a duração abaixo do tempo
-                    # já executado por uma ocorrência ativa
-                    for o in ocorrencias_ativas:
-                        tempo_executado = duracao_antiga - o.tempo_restante
-
-                        if dur < tempo_executado:
-                            mostrar_alerta_erro(
-                                app,
-                                "A nova duração não pode ser menor "
-                                "que o tempo já executado pela ocorrência."
-                            )
-                            return
-
-                    # Atualiza o tempo restante de cada ocorrência
-                    for o in ocorrencias_ativas:
-                        o.tempo_restante += diferenca
-
-                # Atualiza a duração no TCB
-                tarefa.duracao = dur
-
-
-            # 3. Validação do Tempo de Ingresso
-            if v_ingresso:
-                ing = int(v_ingresso)
-                if ing < 0:
-                    mostrar_alerta_erro(app, "Modificação Recusada:\nO tempo de ingresso não pode ser um número negativo.")
-                    return
-                
-                # Impede alterar o tempo de ingresso para o passado se a tarefa já tiver iniciado execução
-                if simulador and simulador.tempo_global > ing and getattr(tarefa, 'tempo_execucao', 0) > 0:
-                    mostrar_alerta_erro(
-                        app, 
-                        f"Modificação Semântica Inválida:\nA tarefa '{v_id}' já começou a executar no tick {tarefa.ingresso}.\n"
-                        f"Não é possível alterar o ingresso para o passado ({ing}) durante a simulação."
-                    )
-                    return
-                tarefa.ingresso = ing
-
-            # 4. Validação de Período e Prazo
-            if v_periodo:
-                per = int(v_periodo)
-                if per < 0:
-                    mostrar_alerta_erro(app, "Modificação Recusada:\nO período da tarefa não pode ser negativo.")
-                    return
-                tarefa.periodo = per
-
-            if v_prazo:
-                prz = int(v_prazo)
-                if prz <= 0:
-                    mostrar_alerta_erro(app, "Modificação Recusada:\nO prazo (deadline) deve ser maior que zero.")
-                    return
-                tarefa.prazo = prz
-
-            if v_cor:
-                tarefa.cor = v_cor
-
-            if simulador:
-                simulador.atualizar_estados()
-
-            atualizar_tabela_tarefas()
-
-            # Limpa os campos do formulário após aplicar as edições
-            entry_id.delete(0, 'end')
-            entry_cor.delete(0, 'end')
-            entry_ingresso.delete(0, 'end')
-            entry_duracao.delete(0, 'end')
-            entry_periodo.delete(0, 'end')
-            entry_prazo.delete(0, 'end')
-            entry_estado.delete(0, 'end')
-
-            label_status.configure(text=f"Tarefa {v_id} atualizada!", text_color="#55FF55")
-
-        except ValueError:
-            mostrar_alerta_erro(app, "Modificação Recusada:\nOs campos de Ingresso, Duração, Período e Prazo aceitam apenas números inteiros.")
+            proposta.algoritmo.preparar_tarefas(proposta.tarefas)
+            aceitar_proposta(proposta)
+            for campo in (entry_id, entry_estado, *campos):
+                campo.delete(0, "end")
+            label_status.configure(text=f"Tarefa {identificador} salva.", text_color="#55FF55")
+        except (ValueError, TclError) as erro:
+            mostrar_alerta_erro(app, str(erro))
 
     def abrir_seletor_de_arquivo():
-        """Abre caixa de diálogo para carregar e validar um ficheiro de configuração de texto (.txt)."""
-        nonlocal tcbs_do_sistema
-        caminho_selecionado = filedialog.askopenfilename(
+        nonlocal simulador, tcbs_do_sistema
+        caminho = filedialog.askopenfilename(
             title="Selecione o arquivo de configuração",
-            filetypes=[("Arquivos de Texto", "*.txt"), ("Todos os Arquivos", "*.*")]
+            filetypes=[("Arquivos de Texto", "*.txt"), ("Todos os Arquivos", "*.*")],
         )
-        
-        if caminho_selecionado:
-            cfg_so, lista_tarefas, erro = validar_configuracao(caminho_selecionado)
+        if not caminho:
+            return
+        cfg_so, lista_tarefas, erro = validar_configuracao(caminho)
+        if erro:
+            mostrar_alerta_erro(app, erro)
+            return
 
-            if erro:
-                mostrar_alerta_erro(app, erro)
-                label_status.configure(text="Aguardando um arquivo válido...", text_color="white")
-            else:
+        try:
+            tarefas = [TCB(*valores) for valores in lista_tarefas]
+            for tarefa in tarefas:
                 try:
-                    for tarefa in lista_tarefas:
-                        try:
-                            app.winfo_rgb(tarefa[1])
-                        except TclError as erro_cor:
-                            raise ValueError(f"Cor inválida para a tarefa {tarefa[0]}: {tarefa[1]}") from erro_cor
+                    app.winfo_rgb(tarefa.cor)
+                except TclError:
+                    raise ValueError(f"Cor inválida para a tarefa {tarefa.id}: {tarefa.cor}.") from None
+            algoritmo, quantum, cpus = cfg_so
+            proposta = Simulador(tarefas, ESCALONADORES[algoritmo.upper()](int(quantum)), int(cpus))
+        except ValueError as erro:
+            mostrar_alerta_erro(app, str(erro))
+            return
 
-                    # Carrega as configurações globais do SO lidas do ficheiro
-                    algoritmo, quantum, qtde_cpus = cfg_so
-                    config_so["algoritmo"] = algoritmo.upper()
-                    config_so["quantum"] = int(quantum)
-                    config_so["cpus"] = int(qtde_cpus)
+        parar_execucao_automatica()
+        simulador = proposta
+        tcbs_do_sistema = proposta.tarefas
+        sincronizar_configuracao()
+        atualizar_graficos_e_tabelas()
+        label_status.configure(
+            text=f"Arquivo carregado: {Path(caminho).name} | Tarefas: {len(tarefas)}",
+            text_color="#55FF55",
+        )
 
-                    combo_algoritmo.set(config_so["algoritmo"])
-                    entry_so_quantum.delete(0, 'end')
-                    entry_so_quantum.insert(0, str(config_so["quantum"]))
-                    entry_so_cpus.delete(0, 'end')
-                    entry_so_cpus.insert(0, str(config_so["cpus"]))
-
-                    # Substitui as tarefas atuais pelas tarefas importadas
-                    parar_execucao_automatica()
-                    tcbs_do_sistema = []
-                    
-                    for tarefa in lista_tarefas:
-                        v_id, v_cor, v_ingresso, v_duracao, v_periodo, v_prazo, v_lista = tarefa
-                        novo_tcb = TCB(
-                            id=v_id,
-                            cor=v_cor,
-                            ingresso=int(v_ingresso),
-                            duracao=int(v_duracao),
-                            periodo=int(v_periodo),
-                            prazo=int(v_prazo),
-                            lista_eventos=v_lista
-                        )
-                        tcbs_do_sistema.append(novo_tcb)
-                    
-                    carregar_simulador_inicial()
-                    atualizar_graficos_e_tabelas()
-
-                    mensagem_sucesso = (f"Arquivo carregado: {Path(caminho_selecionado).name}\n"
-                                        f"Tarefas: {len(tcbs_do_sistema)}")
-                    
-                    ignoradas = sum(tarefa.periodo == 0 for tarefa in tcbs_do_sistema)
-                    if ignoradas:
-                        mensagem_sucesso += f"\nTarefas aperiódicas ignoradas: {ignoradas}"
-                    label_status.configure(text=mensagem_sucesso, text_color="#55FF55")
-
-                except ValueError as e:
-                    mostrar_alerta_erro(
-                        app,
-                        f"Erro na configuração:\n{str(e)}"
-                    )
-                    label_status.configure(
-                        text="Erro nos dados do arquivo.",
-                        text_color="#FF5555"
-                    )
-
-
-    # -------------------------------------------------------------------------
     # CONTROLO DE TEMPO DA SIMULAÇÃO
     # -------------------------------------------------------------------------
     execucao_automatica_ativa = False
@@ -450,7 +337,9 @@ def start_interface():
         simulador.carregar_estado(simulador.tempo_global - 1)
 
         #sincroniza as tarefas da interface com as tarefas restauradas pelo simulador
-        tcbs_do_sistema[:] = simulador.tarefas
+        nonlocal tcbs_do_sistema
+        tcbs_do_sistema = simulador.tarefas
+        sincronizar_configuracao()
         atualizar_graficos_e_tabelas()
 
     def avancar_simulacao():
@@ -474,7 +363,11 @@ def start_interface():
     def resetar_simulacao():
         """Reinicia no tick zero usando os parâmetros e tarefas atuais."""
         parar_execucao_automatica()
-        carregar_simulador_inicial()
+        try:
+            carregar_simulador_inicial()
+        except ValueError as erro:
+            mostrar_alerta_erro(app, str(erro))
+            return
         atualizar_graficos_e_tabelas()
         label_status.configure(text="Simulação reiniciada.", text_color="#55FF55")
 
@@ -613,7 +506,7 @@ def start_interface():
     # 2. Formulário de Edição/Configuração de Tarefas
     lbl_form_titulo = ctk.CTkLabel(
         frame_scroll_forms, 
-        text="Modificar / Configurar Tarefa", 
+        text="Adicionar / Modificar Tarefa",
         font=("Arial", 14, "bold"),
         wraplength=300,
         anchor="w"
@@ -629,15 +522,18 @@ def start_interface():
         return entry
 
     entry_id = criar_campo("ID da tarefa (obrigatório):", "Ex: T1")
-    entry_estado = criar_campo("Novo Estado:", "Nova, Pronta, Executando...")
+    entry_estado = criar_campo("Novo Estado:", "Pronta, Bloqueada, Concluída")
     entry_cor = criar_campo("Nova Cor:", "Ex: Azul")
     entry_ingresso = criar_campo("Novo Ingresso:", "Ex: 0")
     entry_duracao = criar_campo("Nova Duração:", "Ex: 4")
     entry_periodo = criar_campo("Novo Período:", "Ex: 10")
     entry_prazo = criar_campo("Novo Prazo:", "Ex: 8")
+    entry_eventos = criar_campo("Chegadas esporádicas:", "Ex: 0,5,12")
 
-    btn_atualizar = ctk.CTkButton(frame_scroll_forms, text="Salvar Alterações na Tarefa", command=editar_tarefa_existente, fg_color="#1f538d")
-    btn_atualizar.pack(pady=15)
+    btn_atualizar = ctk.CTkButton(frame_scroll_forms, text="Salvar Alterações na Tarefa", command=salvar_tarefa, fg_color="#1f538d")
+    btn_atualizar.pack(pady=(10, 5))
+    btn_adicionar = ctk.CTkButton(frame_scroll_forms, text="Adicionar Tarefa", command=lambda: salvar_tarefa(criar=True))
+    btn_adicionar.pack(pady=(0, 10))
 
     # --- PAINEL DIREITO: TABELAS, VISUALIZAÇÃO GANTT E CONTROLO ---
     lbl_tabela_so = ctk.CTkLabel(painel_direito, text="Configurações Atuais do Sistema Operacional", font=("Arial", 16, "bold"))

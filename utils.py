@@ -1,6 +1,6 @@
 import re
 
-from structs import ESCALONADORES
+from structs import ESCALONADORES, TCB
 
 
 def validar_configuracao(caminho_selecionado):
@@ -47,9 +47,11 @@ def validar_configuracao(caminho_selecionado):
             ingresso = int(ingresso or 0)
             duracao = int(duracao or 1)
             periodo = int(periodo or duracao)
-            prazo = int(prazo or periodo or duracao)
-            if ingresso < 0 or periodo < 0 or duracao <= 0 or prazo <= 0:
-                raise ValueError("ingresso e período não podem ser negativos, e duração e prazo devem ser positivos")
+            prazo = int(prazo or abs(periodo) or duracao)
+            if ingresso < 0 or duracao <= 0 or prazo <= 0:
+                raise ValueError("ingresso deve ser não negativo, e duração e prazo devem ser positivos")
+            if periodo < 0:
+                eventos = TCB(identificador, cor, ingresso, duracao, periodo, prazo, eventos).instantes_esporadicos()
         except ValueError as erro:
             return None, None, f"Erro na linha {numero}: {erro}."
 
