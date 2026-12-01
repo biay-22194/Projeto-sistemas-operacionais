@@ -29,30 +29,18 @@ Projeto acadêmico de **Sistemas Operacionais**, desenvolvido em **Python**, par
 
 O Tkinter costuma vir com instalações de Python para Windows; em algumas distribuições Linux, pode ser necessário instalar o pacote do sistema (`python3-tk`).
 
-## Instalação e execução
+## Rodar no Linux Mint
 
-Na pasta do projeto, crie e ative um ambiente virtual (recomendado):
+Baixe a branch `projeto-B` e abra um terminal na pasta que contém `main.py`. Use Python 3.10 ou superior. Se o Tkinter ou a criação do ambiente virtual não estiverem disponíveis, instale `python3-tk` e `python3-venv`.
 
 ```bash
 python3 -m venv .venv
-source .venv/bin/activate
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/python main.py
 ```
 
-Em Windows, a ativação é feita por `.venv\Scripts\activate` no Prompt de Comando.
+Clique em **Carregar Arquivo .TXT** e selecione `teste_projeto_b.txt` para experimentar. Para exportar o Gantt em PNG no Mint, instale o Ghostscript com `sudo apt install ghostscript`.
 
-Instale as bibliotecas externas:
-
-```bash
-python -m pip install customtkinter CTkTable Pillow
-```
-
-Execute a interface:
-
-```bash
-python main.py
-```
-
-> Os módulos `main.py`, `interface.py`, `simulator.py`, `structs.py`, `utils.py` e `gantt.py` devem estar na mesma pasta, com esses nomes. Os arquivos de teste são opcionais para iniciar o aplicativo.
 
 ## Formato do arquivo de configuração
 
@@ -108,7 +96,7 @@ Os servidores compartilham uma fila. Um servidor retira um pedido enquanto o ate
 
 A admissão soma a utilização das tarefas periódicas e dos servidores que reservam CPU. Em seguida, simula a carga configurada até o fim e recusa a configuração se uma ocorrência perder o prazo. O teste cobre as dez ativações das tarefas periódicas, a chegada única das aperiódicas, os instantes fornecidos para as esporádicas e a política dos servidores. Para alterações durante a execução, o teste parte do tick atual.
 
-Carregue `teste_projeto_b.txt` na interface para ver um exemplo misto. No formulário, use **Adicionar Tarefa** para incluir uma tarefa ou servidor durante a execução. Para executar os testes do motor, use `python -m unittest teste_projeto_b`.
+Carregue `teste_projeto_b.txt` na interface para ver um exemplo misto. No formulário, use **Adicionar Tarefa** para incluir uma tarefa ou servidor durante a execução.
 
 ## Como utilizar
 
@@ -162,18 +150,6 @@ Projeto-sistemas-operacionais/
 ├── teste_*.txt      # Configurações de teste (quando presentes)
 └── README.md        # Documentação
 ```
-
-## Empacotamento e entrega
-
-O planejamento do projeto prevê criar um executável com **PyInstaller** e verificar sua execução sem instalações adicionais de bibliotecas Python na máquina de destino. **Essa etapa ainda precisa ser concluída e validada**; portanto, o procedimento de distribuição final não é apresentado aqui como já testado.
-
-Para preparar o ambiente de empacotamento:
-
-```bash
-python -m pip install pyinstaller
-```
-
-O empacotamento deve ser realizado e testado no sistema operacional de destino: em geral, um executável gerado no Linux não é um `.exe` de Windows. Depois de gerar o artefato, é necessário verificar abertura da interface, carregamento dos `.txt`, simulação, retrocesso e exportação PNG em uma máquina ou ambiente limpo.
 
 ## Observações
 
