@@ -47,6 +47,9 @@ class RateMonotonic:
             if tcb.periodo > 0:
                 tcb.prioridade = tcb.periodo
 
+    def chave_prioridade(self, ocorrencia):
+        return ocorrencia.tarefa.periodo
+
     def _obter_chave(self, ocorrencia, cpu_atual):
         """
         Gera a tupla de ordenação e desempate:
@@ -61,7 +64,7 @@ class RateMonotonic:
         ja_executando = 0 if (cpu_atual is not None and ocorrencia == cpu_atual) else 1
 
         return (
-            ocorrencia.tarefa.prioridade,  # Prioridade estática RM (baseada no período)
+            self.chave_prioridade(ocorrencia),  # Prioridade estática RM
             ja_executando,                 # (1) Continuidade de execução na CPU
             ocorrencia.prazo_absoluto,     # (2) Prazo limite absoluto
             ocorrencia.tarefa.ingresso,    # (3) Instante de ingresso
@@ -96,6 +99,9 @@ class EarliestDeadlineFirst:
         """
         pass
 
+    def chave_prioridade(self, ocorrencia):
+        return ocorrencia.prazo_absoluto
+
     def _obter_chave(self, ocorrencia, cpu_atual):
         """
         Gera a tupla de ordenação e desempate para o algoritmo EDF:
@@ -109,7 +115,7 @@ class EarliestDeadlineFirst:
         ja_executando = 0 if (cpu_atual is not None and ocorrencia == cpu_atual) else 1
 
         return (
-            ocorrencia.prazo_absoluto,     # Prioridade dinâmica EDF (deadline mais próxima)
+            self.chave_prioridade(ocorrencia),  # Prioridade dinâmica EDF
             ja_executando,                 # (1) Continuidade de execução na CPU
             ocorrencia.prazo_absoluto,     # (2) Prazo limite
             ocorrencia.tarefa.ingresso,    # (3) Instante de ingresso
@@ -125,3 +131,23 @@ class EarliestDeadlineFirst:
         if not ocorrencias_aptas:
             return None
         return min(ocorrencias_aptas, key=lambda o: self._obter_chave(o, cpu_atual))
+
+class FIFO:
+    """Prioriza as ocorrências pela ordem de chegada."""
+
+    def __init__(self, quantum: int = None):
+        self.quantum = quantum
+
+    def preparar_tarefas(self, tcbs):
+        pass
+
+    def chave_prioridade(self, ocorrencia):
+        return ocorrencia.inicio
+
+
+
+ESCALONADORES = {
+    "RM": RateMonotonic,
+    "EDF": EarliestDeadlineFirst,
+    "FIFO": FIFO,
+}

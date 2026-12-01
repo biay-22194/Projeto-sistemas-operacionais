@@ -1,78 +1,62 @@
-# ----------------------------------------------------------------------------------------------------------------------------------------------
-# LÓGICA DE VALIDAÇÃO E LEITURA DE FICHEIROS DE CONFIGURAÇÃO
-# ----------------------------------------------------------------------------------------------------------------------------------------------
+import re
+
+from structs import ESCALONADORES
+
 
 def validar_configuracao(caminho_selecionado):
-    """
-    Lê e valida sintaticamente o ficheiro de texto de configuração da simulação.
-    
-    Estrutura esperada do ficheiro (delimitado por ';'):
-    - Linha 1: algoritmo_escalonamento; quantum; qtde_cpus
-    - Linhas 2+: id; cor; ingresso; duracao; periodo; prazo; lista_eventos
-    
-    Retorna uma tupla: (config_so, lista_tarefas_extraidas, mensagem_erro)
-    - Se a validação for bem-sucedida: (list, list, None)
-    - Se ocorrer um erro: (None, None, str_com_descricao_do_erro)
-    """
+    """Lê os parâmetros do SO e das tarefas, preservando os campos vazios."""
     try:
-        with open(caminho_selecionado, 'r', encoding='utf-8') as arquivo:
-            # Remove espaços em branco nas extremidades e ignora linhas vazias
-            linhas = [linha.strip() for linha in arquivo if linha.strip()]
+        with open(caminho_selecionado, encoding="utf-8-sig") as arquivo:
+            linhas = [(n, l.strip()) for n, l in enumerate(arquivo, 1) if l.strip()]
+    except (OSError, UnicodeError) as erro:
+        return None, None, f"Erro ao ler arquivo: {erro}"
 
-            # Garante o requisito mínimo: 1 linha para o SO e pelo menos 1 linha de tarefa
-            if len(linhas) < 2:
-                return None, None, "Erro: O arquivo deve conter pelo menos 2 linhas (configuração do SO e uma tarefa)."
+    if len(linhas) < 2:
+        return None, None, "O arquivo deve conter a configuração do SO e pelo menos uma tarefa."
 
-            # --- Processamento da Linha 1: Parâmetros do Sistema Operativo ---
-            linha1_valores = [v.strip().lower() for v in linhas[0].split(';') if v.strip()]
-            
-            # Verifica se os 3 parâmetros globais essenciais foram fornecidos (Algoritmo, Quantum, CPUs)
-            if len(linha1_valores) < 3:
-                return None, None, f"Erro na Linha 1: esperados 3 parâmetros do SO, encontrados {len(linha1_valores)}."
-            
-            config_so = linha1_valores[:3]
+    numero, cabecalho = linhas[0]
+    try:
+        campos = cabecalho.removesuffix(";").split(";")
+        if len(campos) > 3:
+            raise ValueError("informe até 3 parâmetros do SO")
+        algoritmo, quantum, cpus = (
+            valor.strip() or padrao
+            for valor, padrao in zip(campos + [""] * (3 - len(campos)), ("RM", "2", "1"))
+        )
+        if algoritmo.upper() not in ESCALONADORES:
+            raise ValueError(f"algoritmo inválido: {algoritmo}")
+        if int(quantum) <= 0 or int(cpus) <= 0:
+            raise ValueError("quantum e quantidade de CPUs devem ser maiores que zero")
+    except ValueError as erro:
+        return None, None, f"Erro na linha {numero}: {erro}."
 
-            # --- Processamento das Linhas 2+: Mapeamento dos TCBs das Tarefas ---
-            lista_tarefas_extraidas = []
-            ids_encontrados = set()
-            
-            for num_linha, linha in enumerate(linhas[1:], start=2):
-                # Normaliza e divide os atributos pelo delimitador ';'
-                valores_tarefa = [v.strip().lower() for v in linha.split(';') if v.strip()]
-                
-                # Valida se a tarefa atual tem os 7 parâmetros
-               
-                
-                lista_tarefas_extraidas.append(valores_tarefa)
+    tarefas = []
+    ids = set()
+    for numero, linha in linhas[1:]:
+        campos = linha.removesuffix(";").split(";", 6)
+        campos = [campo.strip() for campo in campos]
+        campos.extend([""] * (7 - len(campos)))
+        identificador, cor, ingresso, duracao, periodo, prazo, eventos = campos
+        identificador = identificador.lower()
 
-                                # Validate period and deadline
-                try:
-                    periodo = int(valores_tarefa[4])
-                    prazo = int(valores_tarefa[5])
-                except ValueError:
-                    return (
-                        None,
-                        None,
-                        f"Erro na linha {num_linha}: período e prazo devem ser números inteiros."
-                    )
+        try:
+            if not identificador:
+                raise ValueError("informe o ID da tarefa")
+            if identificador in ids:
+                raise ValueError(f"ID duplicado: {identificador}")
+            ingresso = int(ingresso or 0)
+            duracao = int(duracao or 1)
+            periodo = int(periodo or duracao)
+            prazo = int(prazo or periodo or duracao)
+            if ingresso < 0 or periodo < 0 or duracao <= 0 or prazo <= 0:
+                raise ValueError("ingresso e período não podem ser negativos, e duração e prazo devem ser positivos")
+        except ValueError as erro:
+            return None, None, f"Erro na linha {numero}: {erro}."
 
-                if periodo < 0:
-                    return (
-                        None,
-                        None,
-                        f"Erro na linha {num_linha}: o período não pode ser negativo."
-                    )
+        ids.add(identificador)
+        cor = (cor or "red").lower()
+        if re.fullmatch(r"[0-9a-f]{6}", cor):
+            cor = "#" + cor
+        tarefas.append([identificador, cor, ingresso, duracao, periodo, prazo, eventos or "[]"])
 
-                if prazo <= 0:
-                    return (
-                        None,
-                        None,
-                        f"Erro na linha {num_linha}: o prazo deve ser maior que zero."
-                    )
-                    
-        return config_so, lista_tarefas_extraidas, None
-
-    except PermissionError:
-        return None, None, "Erro: Sem permissão para abrir este arquivo."
-    except Exception as e:
-        return None, None, f"Erro ao ler arquivo: {str(e)}"
+    return [algoritmo.lower(), quantum, cpus], tarefas, None

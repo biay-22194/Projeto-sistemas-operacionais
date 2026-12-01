@@ -286,6 +286,13 @@ class GraficoGantt(tk.Frame):
                     outline="white"
                 )
 
+            elif tipo == "Sorteio":
+                self.canvas.create_polygon(
+                    x, y + 14, x + 5, y + 19,
+                    x, y + 24, x - 5, y + 19,
+                    fill="#F1C40F"
+                )
+
             elif tipo == "Perda de prazo":
                 # Desenha o 'X' 
                 self.canvas.create_line(
@@ -397,6 +404,12 @@ class GraficoGantt(tk.Frame):
             fill="white",
             anchor="w"
         )
+
+        self.canvas.create_polygon(
+            415, y - 5, 420, y, 415, y + 5, 410, y,
+            fill="#F1C40F"
+        )
+        self.canvas.create_text(430, y, text="Sorteio", fill="white", anchor="w")
 
         # Ajuste dinâmico do container para permitir a rolagem horizontal
         caixa = self.canvas.bbox("all")

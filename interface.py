@@ -1,10 +1,11 @@
 import customtkinter as ctk
 from gantt import GraficoGantt
 from CTkTable import CTkTable
-from tkinter import filedialog
+from tkinter import TclError, filedialog
 from pathlib import Path
 from dataclasses import dataclass, field
-from structs import TCB, RateMonotonic, EarliestDeadlineFirst
+from structs import ESCALONADORES, TCB
+from time import perf_counter
 from utils import validar_configuracao
 from simulator import Simulador
 
@@ -149,13 +150,7 @@ def start_interface():
         quantum_val = config_so["quantum"]
         cpus_val = config_so["cpus"]
 
-        # Seleção da classe do algoritmo de escalonamento
-        if alg_nome == "RM":
-            escalonador = RateMonotonic(quantum=quantum_val)
-        elif alg_nome == "EDF":
-            escalonador = EarliestDeadlineFirst(quantum=quantum_val)
-        else:
-            raise ValueError("Algoritmo inválido.")
+        escalonador = ESCALONADORES[alg_nome](quantum=quantum_val)
 
         # Inicialização do motor de simulação
         simulador = Simulador(
@@ -193,12 +188,9 @@ def start_interface():
 
             # Aplicação dinâmica no simulador ativo sem necessidade de reiniciar
             if simulador:
-                simulador.qtde_cpus = c_val
-                simulador.algoritmo.quantum = q_val
-                if novo_alg == "RM":
-                    simulador.algoritmo = RateMonotonic(quantum=q_val)
-                else:
-                    simulador.algoritmo = EarliestDeadlineFirst(quantum=q_val)
+                simulador.ajustar_cpus(c_val)
+                simulador.algoritmo = ESCALONADORES[novo_alg](quantum=q_val)
+
                 simulador.algoritmo.preparar_tarefas(simulador.tarefas)
 
             atualizar_tabela_so()
@@ -216,7 +208,7 @@ def start_interface():
             return
 
         # Procura a tarefa pelo ID informado
-        tarefa = next((t for t in tcbs_do_sistema if str(t.id) == str(v_id)), None)
+        tarefa = next((t for t in tcbs_do_sistema if str(t.id).lower() == v_id.lower()), None)
 
         if not tarefa:
             mostrar_alerta_erro(app, f"Operação Recusada:\nNenhuma tarefa com o ID '{v_id}' foi encontrada no sistema.")
@@ -386,6 +378,12 @@ def start_interface():
                 label_status.configure(text="Aguardando um arquivo válido...", text_color="white")
             else:
                 try:
+                    for tarefa in lista_tarefas:
+                        try:
+                            app.winfo_rgb(tarefa[1])
+                        except TclError as erro_cor:
+                            raise ValueError(f"Cor inválida para a tarefa {tarefa[0]}: {tarefa[1]}") from erro_cor
+
                     # Carrega as configurações globais do SO lidas do ficheiro
                     algoritmo, quantum, qtde_cpus = cfg_so
                     config_so["algoritmo"] = algoritmo.upper()
@@ -399,7 +397,8 @@ def start_interface():
                     entry_so_cpus.insert(0, str(config_so["cpus"]))
 
                     # Substitui as tarefas atuais pelas tarefas importadas
-                    tcbs_do_sistema.clear()
+                    parar_execucao_automatica()
+                    tcbs_do_sistema = []
                     
                     for tarefa in lista_tarefas:
                         v_id, v_cor, v_ingresso, v_duracao, v_periodo, v_prazo, v_lista = tarefa
@@ -415,13 +414,15 @@ def start_interface():
                         tcbs_do_sistema.append(novo_tcb)
                     
                     carregar_simulador_inicial()
-                    
+                    atualizar_graficos_e_tabelas()
+
                     mensagem_sucesso = (f"Arquivo carregado: {Path(caminho_selecionado).name}\n"
                                         f"Tarefas: {len(tcbs_do_sistema)}")
                     
+                    ignoradas = sum(tarefa.periodo == 0 for tarefa in tcbs_do_sistema)
+                    if ignoradas:
+                        mensagem_sucesso += f"\nTarefas aperiódicas ignoradas: {ignoradas}"
                     label_status.configure(text=mensagem_sucesso, text_color="#55FF55")
-                    atualizar_tabela_so()
-                    atualizar_tabela_tarefas()
 
                 except ValueError as e:
                     mostrar_alerta_erro(
@@ -438,12 +439,14 @@ def start_interface():
     # CONTROLO DE TEMPO DA SIMULAÇÃO
     # -------------------------------------------------------------------------
     execucao_automatica_ativa = False
+    chamada_automatica = None
 
     def retroceder_simulacao():
         """Recua o tempo da simulação em 1 tick, restaurando o estado guardado no histórico."""
         if simulador is None or simulador.tempo_global == 0:
             return
         
+        parar_execucao_automatica()
         simulador.carregar_estado(simulador.tempo_global - 1)
 
         #sincroniza as tarefas da interface com as tarefas restauradas pelo simulador
@@ -456,25 +459,50 @@ def start_interface():
             mostrar_alerta_erro(app, "Carregue um arquivo de configuração primeiro para iniciar a simulação.")
             return
             
+        parar_execucao_automatica()
         simulador.avancar_tick()
         atualizar_graficos_e_tabelas()
 
+    def parar_execucao_automatica():
+        nonlocal execucao_automatica_ativa, chamada_automatica
+        execucao_automatica_ativa = False
+        if chamada_automatica is not None:
+            app.after_cancel(chamada_automatica)
+            chamada_automatica = None
+        btn_auto.configure(text="Execução Automática", fg_color="#8e44ad", hover_color="#732d91")
+
+    def resetar_simulacao():
+        """Reinicia no tick zero usando os parâmetros e tarefas atuais."""
+        parar_execucao_automatica()
+        carregar_simulador_inicial()
+        atualizar_graficos_e_tabelas()
+        label_status.configure(text="Simulação reiniciada.", text_color="#55FF55")
+
     def alternar_execucao_automatica():
-        """Alterna entre o modo de pausa e o modo de execução automática contínua."""
         nonlocal execucao_automatica_ativa
-        execucao_automatica_ativa = not execucao_automatica_ativa
-        
         if execucao_automatica_ativa:
+            parar_execucao_automatica()
+            atualizar_graficos_e_tabelas()
+        elif simulador is not None and not simulador.finalizado:
+            execucao_automatica_ativa = True
             btn_auto.configure(text="Pausar", fg_color="#e74c3c", hover_color="#c0392b")
             executar_loop_automatico()
-        else:
-            btn_auto.configure(text="Execução Automática", fg_color="#8e44ad", hover_color="#732d91")
 
     def executar_loop_automatico():
-        """Loop recursivo temporizado para avançar os ticks automaticamente a cada 1 segundo."""
-        if execucao_automatica_ativa and not getattr(simulador, 'finalizado', False):
-            avancar_simulacao()
-            app.after(1000, executar_loop_automatico)
+        """Processa um lote curto de ticks e devolve o controle à interface."""
+        nonlocal chamada_automatica
+        chamada_automatica = None
+        limite = perf_counter() + 0.015
+        while not simulador.finalizado:
+            simulador.avancar_tick()
+            if perf_counter() >= limite:
+                break
+
+        if simulador.finalizado:
+            parar_execucao_automatica()
+            atualizar_graficos_e_tabelas()
+        else:
+            chamada_automatica = app.after(1, executar_loop_automatico)
 
     def atualizar_graficos_e_tabelas():
         """Redesenha todos os componentes visuais do Gantt, tabelas e rótulos de estado."""
@@ -492,7 +520,7 @@ def start_interface():
         if getattr(simulador, 'finalizado', False):
             label_status.configure(text="Simulação finalizada!", text_color="#55FF55")
             if execucao_automatica_ativa:
-                alternar_execucao_automatica()
+                parar_execucao_automatica()
     
     def exportar_gantt_png():
         """Abre a caixa de diálogo para salvar a imagem PNG do gráfico de Gantt em alta definição."""
@@ -543,6 +571,9 @@ def start_interface():
     btn_carregar = ctk.CTkButton(painel_esquerdo, text="Carregar Arquivo .TXT", command=abrir_seletor_de_arquivo)
     btn_carregar.pack(pady=10)
 
+    btn_resetar = ctk.CTkButton(painel_esquerdo, text="Resetar Simulação", command=resetar_simulacao)
+    btn_resetar.pack(pady=(0, 5))
+
     label_status = ctk.CTkLabel(painel_esquerdo, text="Aguardando arquivo...", justify="center", wraplength=320)
     label_status.pack(pady=5)
 
@@ -560,7 +591,7 @@ def start_interface():
     lbl_so_titulo.pack(fill="x", padx=10, pady=(10, 5))
 
     ctk.CTkLabel(frame_scroll_forms, text="Algoritmo de Escalonamento:", font=("Arial", 12)).pack(anchor="w", padx=10)
-    combo_algoritmo = ctk.CTkOptionMenu(frame_scroll_forms, values=["RM", "EDF"])
+    combo_algoritmo = ctk.CTkOptionMenu(frame_scroll_forms, values=list(ESCALONADORES))
     combo_algoritmo.set(VALORES_PADRAO_SO["algoritmo"])
     combo_algoritmo.pack(fill="x", padx=10, pady=(0, 5))
 

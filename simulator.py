@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 import copy
-from structs import RateMonotonic
+from itertools import groupby
+import random
 
 @dataclass
 class Ocorrencia:
@@ -39,6 +40,8 @@ class Simulador:
         self.historico = []            # Registo dos estados em cada tick para o Gráfico de Gantt
         self.eventos_gantt = []        # Eventos pontuais (Chegada, Conclusão, Perda de Prazo)
         self.snapshots = []            # Histórico de estados completos para recuar/avançar ticks
+        self._historico_completo = self.historico
+        self._eventos_completos = self.eventos_gantt
 
         if qtde_cpus < 1:
             raise ValueError("A quantidade de CPUs deve ser maior que zero.")
@@ -64,12 +67,25 @@ class Simulador:
             tarefa.tempo_restante = tarefa.duracao
 
             if tarefa.periodo == 0:
+                tarefa.estado = "Ignorada"
                 print(f"Aviso: tarefa {tarefa.id} ignorada (aperiódica).")
             elif tarefa.periodo < 0:
                 raise ValueError(f"Período inválido na tarefa {tarefa.id}")
 
         # Salva o snapshot inicial do sistema no instante 0
         self.salvar_estado()
+
+    def ajustar_cpus(self, quantidade):
+        """Mantém os processadores remanescentes e devolve tarefas das CPUs removidas à fila."""
+        for ocorrencia in self.cpus[quantidade:]:
+            if ocorrencia is not None and ocorrencia.estado == "Executando":
+                ocorrencia.estado = "Pronta"
+
+        adicionais = max(0, quantidade - len(self.cpus))
+        self.cpus = self.cpus[:quantidade] + [None] * adicionais
+        self.tempo_no_quantum = self.tempo_no_quantum[:quantidade] + [0] * adicionais
+        self.tempo_desligado = self.tempo_desligado[:quantidade] + [0] * adicionais
+        self.qtde_cpus = quantidade
 
     def ativar_tarefas(self):
         """
@@ -121,51 +137,36 @@ class Simulador:
             if o.estado in ("Pronta", "Executando")
         ]
 
+        em_execucao = {id(o) for o in self.cpus if o is not None}
+
+        def chave_selecao(o):
+            return (
+                self.algoritmo.chave_prioridade(o),
+                id(o) not in em_execucao,
+                o.prazo_absoluto,
+                o.tarefa.ingresso,
+                o.tarefa.duracao,
+            )
+
+        aptas.sort(key=chave_selecao)
         selecionadas = []
+        for _, grupo in groupby(aptas, key=chave_selecao):
+            vagas = self.qtde_cpus - len(selecionadas)
+            if not vagas:
+                break
+            empatadas = list(grupo)
+            # Só há sorteio se o empate decidir quem fica de fora.
+            if len(empatadas) > vagas:
+                empatadas = random.sample(empatadas, vagas)
+                for ocorrencia in empatadas:
+                    self.eventos_gantt.append({
+                        "tempo": self.tempo_global,
+                        "tarefa": ocorrencia.tarefa.id,
+                        "ocorrencia": ocorrencia.numero,
+                        "tipo": "Sorteio",
+                    })
+            selecionadas.extend(empatadas)
 
-        # Ocorrências que já se encontravam a executar em alguma CPU no tick anterior
-        ocorrencias_em_execucao = [
-            o for o in self.cpus if o is not None
-        ]
-
-        # Seleção gulosa das ocorrências de maior prioridade até preencher as CPUs
-        while aptas and len(selecionadas) < self.qtde_cpus:
-
-            def chave_selecao(o):
-                """
-                Define a prioridade principal e a hierarquia de desempate:
-                1. Prioridade do Algoritmo (Período em RM ou Prazo Absoluto em EDF)
-                2. Manutenção da CPU (prefere manter a tarefa que já executava para evitar troca de contexto)
-                3. Menor Prazo Absoluto
-                4. Menor Instante de Ingresso
-                5. Menor Duração
-                6. Ordem Alfabética do ID
-                """
-                if isinstance(self.algoritmo, RateMonotonic):
-                    prioridade = o.tarefa.periodo
-                else:
-                    prioridade = o.prazo_absoluto
-
-                ja_executando = (
-                    0 if any(o is atual for atual in ocorrencias_em_execucao)
-                    else 1
-                )
-
-                return (
-                    prioridade,
-                    ja_executando,
-                    o.prazo_absoluto,
-                    o.tarefa.ingresso,
-                    o.tarefa.duracao,
-                    str(o.tarefa.id)
-                )
-
-            # Escolhe a ocorrência com menor valor na chave de seleção (maior prioridade)
-            proxima = min(aptas, key=chave_selecao)
-
-            selecionadas.append(proxima)
-            aptas.remove(proxima)
-        
         # Mapeamento e distribuição das tarefas selecionadas entre os núcleos de CPU
         novas_cpus = [None] * self.qtde_cpus
         
@@ -299,8 +300,8 @@ class Simulador:
             "tarefas": self.tarefas,
             "ocorrencias": self.ocorrencias,
             "finalizado": self.finalizado,
-            "historico": self.historico,
-            "eventos_gantt": self.eventos_gantt,
+            "total_historico": len(self.historico),
+            "total_eventos": len(self.eventos_gantt),
             "cpus": self.cpus,
             "tempo_desligado": self.tempo_desligado,
             "tempo_no_quantum": self.tempo_no_quantum,
@@ -311,6 +312,9 @@ class Simulador:
         if len(self.snapshots) > self.tempo_global:
             self.snapshots = self.snapshots[:self.tempo_global]
             
+        # Os registros dos ticks são acrescentados ao fim e nunca são editados.
+        self._historico_completo = self.historico
+        self._eventos_completos = self.eventos_gantt
         self.snapshots.append(estado_atual)
 
     def carregar_estado(self, tempo):
@@ -321,12 +325,13 @@ class Simulador:
             self.tarefas = estado["tarefas"]
             self.ocorrencias = estado["ocorrencias"]
             self.finalizado = estado["finalizado"]
-            self.historico = estado["historico"]
-            self.eventos_gantt = estado["eventos_gantt"]
+            self.historico = self._historico_completo[:estado["total_historico"]]
+            self.eventos_gantt = self._eventos_completos[:estado["total_eventos"]]
             self.cpus = estado["cpus"]
             self.tempo_desligado = estado["tempo_desligado"]
             self.tempo_no_quantum = estado["tempo_no_quantum"]
             self.ativacoes = estado["ativacoes"]
+            self.ajustar_cpus(self.qtde_cpus)
 
     def verificar_prazos(self):
         """Verifica se alguma ocorrência em aberto ultrapassou o seu prazo limite absoluto (deadline)."""
@@ -348,7 +353,7 @@ class Simulador:
 
     def verificar_fim(self):
         """Avalia se todas as tarefas do sistema foram concluídas para encerrar a simulação."""
-        todas_concluidas = all(getattr(tarefa, 'estado', '') == "Concluída" for tarefa in self.tarefas)
+        todas_concluidas = all(getattr(tarefa, 'estado', '') in ("Concluída", "Ignorada") for tarefa in self.tarefas)
         
         if todas_concluidas and self.tarefas:
             self.finalizado = True
